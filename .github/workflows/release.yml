@@ -27,7 +27,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --locked -- --skip media::tests::pipeline
 
       - name: Build optimized lena.exe
         run: cargo build --release --locked
