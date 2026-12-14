@@ -410,7 +410,10 @@ fn setting_toggle(
         )
 }
 
-const ACTIONS: [(&str, u32, u32); 11] = [
+/// Set by the "Quit Lena" command; the UI loop then stops recording and exits.
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const ACTIONS: [(&str, u32, u32); 12] = [
     ("Open Library", 0xe8f1, 0x38bdf8),
     ("Open Rewind", 0xe81c, 0xef4444),
     ("Import clips, folders, or drives", 0xe8b5, 0x5eead4),
@@ -422,6 +425,7 @@ const ACTIONS: [(&str, u32, u32); 11] = [
     ("Open clips folder", 0xe8b7, 0x38bdf8),
     ("Audio & microphone settings", 0xe720, 0xfbbf24),
     ("Check for updates", 0xe895, 0xa78bfa),
+    ("Quit Lena (stops recording)", 0xe711, 0xfb7185),
 ];
 
 fn action_icon(i: usize) -> Div {
@@ -718,11 +722,12 @@ impl Studio {
                 self.section = 1;
                 self.refresh_audio_devices();
             }
-            _ => {
+            10 => {
                 self.reset(2);
                 self.section = 5;
                 updater::check_now(self.data.clone());
             }
+            _ => QUIT_REQUESTED.store(true, Ordering::SeqCst),
         }
     }
 
@@ -7762,6 +7767,21 @@ impl Render for Studio {
     }
 }
 
+fn graceful_stop(data: &Shared) {
+    {
+        let mut s = data.lock().unwrap();
+        s.closing = true;
+        s.cfg.enabled = false;
+        s.generation += 1;
+    }
+    for _ in 0..100 {
+        if data.lock().unwrap().stopped {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn run(data: Shared) {
     Application::new().run(move |cx| {
         cx.text_system()
@@ -7771,18 +7791,7 @@ pub fn run(data: Shared) {
             .expect("bundled Inter");
         let shutdown = data.clone();
         cx.on_window_closed(move |cx| {
-            {
-                let mut s = shutdown.lock().unwrap();
-                s.closing = true;
-                s.cfg.enabled = false;
-                s.generation += 1;
-            }
-            for _ in 0..100 {
-                if shutdown.lock().unwrap().stopped {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+            graceful_stop(&shutdown);
             cx.quit();
         })
         .detach();
@@ -7801,6 +7810,16 @@ pub fn run(data: Shared) {
                 ..Default::default()
             },
             move |window, cx| {
+                let quit_data = data.clone();
+                // The X button minimizes to the taskbar so recording keeps running;
+                // real exits (updater restart, Ctrl+K quit) go through cx.quit().
+                window.on_window_should_close(cx, |window, _cx| {
+                    if updater::RESTART_REQUESTED.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                    window.minimize_window();
+                    false
+                });
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     if !background {
@@ -7810,6 +7829,13 @@ pub fn run(data: Shared) {
                         loop {
                             if updater::RESTART_REQUESTED.load(Ordering::SeqCst) {
                                 let _ = cx.update(|cx| cx.quit());
+                                break;
+                            }
+                            if QUIT_REQUESTED.load(Ordering::SeqCst) {
+                                let _ = cx.update(|cx| {
+                                    graceful_stop(&quit_data);
+                                    cx.quit();
+                                });
                                 break;
                             }
                             let delay = this.update(cx, |u: &mut Studio, cx| {
