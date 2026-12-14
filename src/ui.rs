@@ -65,9 +65,26 @@ fn video_time(ms: i64) -> String {
     }
 }
 
+/// Windows 11 ships "Segoe Fluent Icons"; Windows 10 only has "Segoe MDL2 Assets"
+/// (same codepoints for everything we use). Pick whichever is installed.
+fn icon_font() -> &'static str {
+    static FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let dir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| r"C:\Windows".into())
+            .join("Fonts");
+        if dir.join("SegoeIcons.ttf").exists() {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe MDL2 Assets"
+        }
+    })
+}
+
 fn glyph(code: u32) -> Div {
     div()
-        .font_family("Segoe Fluent Icons")
+        .font_family(icon_font())
         .text_size(px(15.))
         .child(char::from_u32(code).unwrap().to_string())
 }
