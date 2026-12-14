@@ -1,0 +1,10 @@
+/target/
+/tools/
+/dist/
+/.impeccable/
+/ffmpeg.zip
+/lena.exe
+*.exe.old
+*.exe.new
+/*.log
+*.pdb

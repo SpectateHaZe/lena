@@ -1,0 +1,79 @@
+name: Release Lena
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build optimized lena.exe
+        run: cargo build --release --locked
+
+      - name: Download FFmpeg essentials for portable bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg-essentials.zip"
+          Expand-Archive -Path "ffmpeg-essentials.zip" -DestinationPath "ffmpeg-extract" -Force
+          $binDir = Get-ChildItem -Path "ffmpeg-extract" -Recurse -Directory -Filter "bin" | Select-Object -First 1
+          if (-not $binDir) { throw "Could not find FFmpeg bin directory" }
+          New-Item -ItemType Directory -Path "dist\stage\tools" -Force | Out-Null
+          Copy-Item "target\release\lena.exe" "dist\stage\lena.exe"
+          Copy-Item "target\release\lena.exe" "dist\lena.exe"
+          Copy-Item (Join-Path $binDir.FullName "ffmpeg.exe") "dist\stage\tools\ffmpeg.exe"
+          Copy-Item (Join-Path $binDir.FullName "ffprobe.exe") "dist\stage\tools\ffprobe.exe"
+          Copy-Item (Join-Path $binDir.FullName "ffplay.exe") "dist\stage\tools\ffplay.exe"
+          Copy-Item "LICENSE" "dist\stage\LICENSE.txt"
+
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $zipPath = "dist\Lena-$tag-windows-x64.zip"
+          Compress-Archive -Path "dist\stage\*" -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash "dist\lena.exe" -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          $zipName = Split-Path $zipPath -Leaf
+          @(
+            "$exeHash  lena.exe"
+            "$zipHash  $zipName"
+          ) | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Lena ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ### Quick Install (Windows 11 x64)
+            1. Download **`Lena-${{ inputs.tag || github.ref_name }}-windows-x64.zip`** below.
+            2. Extract anywhere (e.g. `Desktop\Lena` or `Documents\Lena`).
+            3. Run **`lena.exe`** — future updates download and install automatically inside the app.
+
+            *(The standalone `lena.exe` and `SHA256SUMS.txt` assets are used by Lena's built-in auto-updater.)*
+          files: |
+            dist/lena.exe
+            dist/Lena-*-windows-x64.zip
+            dist/SHA256SUMS.txt
