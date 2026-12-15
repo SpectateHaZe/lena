@@ -20,6 +20,7 @@ mod feedback;
 mod import;
 mod media;
 mod platform;
+mod tray;
 mod ui;
 mod updater;
 type Shared = Arc<Mutex<State>>;

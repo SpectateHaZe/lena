@@ -7768,6 +7768,7 @@ impl Render for Studio {
 }
 
 fn graceful_stop(data: &Shared) {
+    crate::tray::remove();
     {
         let mut s = data.lock().unwrap();
         s.closing = true;
@@ -7796,6 +7797,7 @@ pub fn run(data: Shared) {
         })
         .detach();
         let background = std::env::args().any(|a| a == "--background");
+        crate::tray::start(background);
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         cx.open_window(
             WindowOptions {
@@ -7811,13 +7813,13 @@ pub fn run(data: Shared) {
             },
             move |window, cx| {
                 let quit_data = data.clone();
-                // The X button minimizes to the taskbar so recording keeps running;
-                // real exits (updater restart, Ctrl+K quit) go through cx.quit().
-                window.on_window_should_close(cx, |window, _cx| {
+                // The X button hides Lena into the system tray so recording keeps
+                // running; real exits (tray Quit, Ctrl+K quit, updater) use cx.quit().
+                window.on_window_should_close(cx, |_window, _cx| {
                     if updater::RESTART_REQUESTED.load(Ordering::SeqCst) {
                         return true;
                     }
-                    window.minimize_window();
+                    crate::tray::hide_main();
                     false
                 });
                 cx.new(|cx| {
@@ -7828,10 +7830,13 @@ pub fn run(data: Shared) {
                     cx.spawn(async move |this, cx| {
                         loop {
                             if updater::RESTART_REQUESTED.load(Ordering::SeqCst) {
+                                crate::tray::remove();
                                 let _ = cx.update(|cx| cx.quit());
                                 break;
                             }
-                            if QUIT_REQUESTED.load(Ordering::SeqCst) {
+                            if QUIT_REQUESTED.load(Ordering::SeqCst)
+                                || crate::tray::QUIT_REQUESTED.load(Ordering::SeqCst)
+                            {
                                 let _ = cx.update(|cx| {
                                     graceful_stop(&quit_data);
                                     cx.quit();
