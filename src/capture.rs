@@ -1120,7 +1120,7 @@ pub fn start_hw(
             out1,
             dev,
             ctx,
-            mut dupl,
+            dupl,
             mft,
             _mgr,
             is_async,
@@ -1262,13 +1262,22 @@ pub fn start_hw(
         let mut last_preview = Instant::now() - Duration::from_secs(10);
         let mut frame_num = 0u64;
         let start = Instant::now();
+        // Desktop Duplication recovery state. The old duplication MUST be released
+        // before DuplicateOutput can succeed again, so keep it in an Option.
+        let mut dupl = Some(dupl);
+        let mut last_new_frame = Instant::now();
+        let mut last_recreate = Instant::now();
+        let mut lost_since: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) && !failed_flag.load(Ordering::Relaxed) {
             let mut dirty = false;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res = None;
-            let acquire = unsafe {
-                dupl.AcquireNextFrame(if frame_num == 0 { 100 } else { 0 }, &mut info, &mut res)
+            let acquire = match &dupl {
+                Some(d) => unsafe {
+                    d.AcquireNextFrame(if frame_num == 0 { 100 } else { 0 }, &mut info, &mut res)
+                },
+                None => Err(windows::core::Error::from(DXGI_ERROR_ACCESS_LOST)),
             };
             match acquire {
                 Ok(()) => {
@@ -1280,22 +1289,48 @@ pub fn start_hw(
                             ctx.CopyResource(&desktop_tex, &tex);
                         }
                         dirty = true;
+                        last_new_frame = Instant::now();
                     }
-                    if !cfg.hide_cursor
-                        && cursor.update(&dupl, &info, &dev, &vdev, &vpenum)
-                    {
+                    let d = dupl.as_ref().unwrap();
+                    if !cfg.hide_cursor && cursor.update(d, &info, &dev, &vdev, &vpenum) {
                         dirty = true;
                     }
-                    let _ = unsafe { dupl.ReleaseFrame() };
+                    let _ = unsafe { d.ReleaseFrame() };
                 }
                 Err(e) => {
-                    if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
-                        // Desktop switch / UAC / fullscreen transition: try re-creating duplication.
-                        if let Ok(new_dupl) = unsafe { out1.DuplicateOutput(&dev) } {
-                            dupl = new_dupl;
-                            dirty = true;
-                        } else {
-                            thread::sleep(Duration::from_millis(25));
+                    // Lost access (desktop switch, UAC, lock screen, fullscreen game or
+                    // resolution change), or no new frame for a while, which can mean
+                    // duplication silently stalled. Recreate it instead of re-encoding the
+                    // last frame forever.
+                    let lost = e.code() != DXGI_ERROR_WAIT_TIMEOUT;
+                    let stale = last_new_frame.elapsed() > Duration::from_secs(5)
+                        && last_recreate.elapsed() > Duration::from_secs(5);
+                    if lost || stale {
+                        last_recreate = Instant::now();
+                        dupl = None; // release before re-duplicating
+                        match unsafe { out1.DuplicateOutput(&dev) } {
+                            Ok(new_dupl) => {
+                                let desc = unsafe { new_dupl.GetDesc() };
+                                if desc.ModeDesc.Width != src_w || desc.ModeDesc.Height != src_h {
+                                    // Display mode changed: restart the whole pipeline
+                                    // with correctly sized textures.
+                                    failed_flag.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                dupl = Some(new_dupl);
+                                lost_since = None;
+                                last_new_frame = Instant::now();
+                            }
+                            Err(_) => {
+                                let since = *lost_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() > Duration::from_secs(3) {
+                                    // Output gone (monitor unplugged, adapter reset):
+                                    // let the supervisor rebuild capture from scratch.
+                                    failed_flag.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
                         }
                     }
                 }

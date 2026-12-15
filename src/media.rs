@@ -532,8 +532,13 @@ pub fn start(shared: Shared) {
                     let _ = child.kill();
                     let _ = child.wait();
                     if dead && !changed {
-                        if hw.is_some() {
+                        if hw.is_some() && now() - *id < 30_000 {
+                            // Hardware capture failed right after starting: fall back.
                             hw_disabled = true;
+                        } else if hw.is_some() {
+                            // Ran fine, then lost the display (mode change, GPU reset):
+                            // rebuild the hardware pipeline shortly.
+                            retry = Instant::now() + Duration::from_secs(2);
                         } else if !legacy && cfg.monitor == 0 {
                             legacy = true;
                         } else {

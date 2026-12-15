@@ -7376,9 +7376,9 @@ impl Render for Studio {
             let saved_file = s.last_saved.clone().filter(|_| s.notice.starts_with("Saved"));
             Some(
                 row()
-                    .absolute()
-                    .bottom(px(16.))
-                    .right(px(20.))
+                    // Top-center, clear of the editor's Save/Export buttons, and
+                    // occluding so clicks on Copy/Reveal never reach what's underneath.
+                    .occlude()
                     .px(px(12.))
                     .h(px(36.))
                     .gap(px(10.))
@@ -7718,7 +7718,18 @@ impl Render for Studio {
                     .opacity(0.84 + 0.16 * ease)
                     .child(body),
             )
-            .when_some(toast, |d, t| d.child(t))
+            .when_some(toast, |d, t| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(60.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(t),
+                )
+            })
             .when(self.import_open, |d| d.child(self.import_sheet(&s, cx)))
             .when(self.commands, |d| d.child(self.palette(cx)));
 
