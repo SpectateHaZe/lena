@@ -513,8 +513,8 @@ struct CursorState {
     y: i32,
     w: u32,
     h: u32,
-    tex: Option<ID3D11Texture2D>,
-    view: Option<ID3D11VideoProcessorInputView>,
+    /// Decoded cursor image, BGRA with straight alpha.
+    pix: Vec<u8>,
     buf: Vec<u8>,
 }
 
@@ -526,8 +526,7 @@ impl Default for CursorState {
             y: 0,
             w: 0,
             h: 0,
-            tex: None,
-            view: None,
+            pix: Vec::new(),
             buf: Vec::new(),
         }
     }
@@ -538,9 +537,6 @@ impl CursorState {
         &mut self,
         dupl: &IDXGIOutputDuplication,
         info: &DXGI_OUTDUPL_FRAME_INFO,
-        dev: &ID3D11Device,
-        vdev: &ID3D11VideoDevice,
-        vpenum: &ID3D11VideoProcessorEnumerator,
     ) -> bool {
         if info.LastMouseUpdateTime == 0 {
             return false;
@@ -572,13 +568,10 @@ impl CursorState {
             if ok && shape.Width > 0 && shape.Height > 0 {
                 let (w, h, rgba) = decode_pointer(&self.buf[..required as usize], &shape);
                 if w > 0 && h > 0 {
-                    if let Ok((tex, view)) = upload_bgra_tex(dev, vdev, vpenum, w, h, &rgba) {
-                        self.w = w;
-                        self.h = h;
-                        self.tex = Some(tex);
-                        self.view = Some(view);
-                        changed = true;
-                    }
+                    self.w = w;
+                    self.h = h;
+                    self.pix = rgba;
+                    changed = true;
                 }
             }
         }
@@ -656,53 +649,78 @@ fn decode_pointer(data: &[u8], info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> (u32, 
     }
 }
 
-fn upload_bgra_tex(
-    dev: &ID3D11Device,
-    vdev: &ID3D11VideoDevice,
-    vpenum: &ID3D11VideoProcessorEnumerator,
-    w: u32,
-    h: u32,
-    bgra: &[u8],
-) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorInputView), String> {
+/// Largest cursor area we composite (cursors are normally 32-128 px).
+const CURSOR_MAX: u32 = 256;
+
+/// Alpha-blend the cursor into `comp` on the CPU, touching only the cursor's box.
+/// Done in software because many AMD/Intel video processors ignore per-pixel alpha
+/// when blending a second stream, which drew the cursor as a solid square.
+fn blend_cursor(
+    ctx: &ID3D11DeviceContext,
+    comp: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
+    cursor: &CursorState,
+    src_w: u32,
+    src_h: u32,
+    scratch: &mut Vec<u8>,
+) {
+    if cursor.w == 0 || cursor.h == 0 || cursor.pix.len() < (cursor.w * cursor.h * 4) as usize {
+        return;
+    }
+    let x0 = cursor.x.max(0);
+    let y0 = cursor.y.max(0);
+    let x1 = (cursor.x + cursor.w.min(CURSOR_MAX) as i32).min(src_w as i32);
+    let y1 = (cursor.y + cursor.h.min(CURSOR_MAX) as i32).min(src_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let bx = D3D11_BOX {
+        left: x0 as u32,
+        top: y0 as u32,
+        front: 0,
+        right: x1 as u32,
+        bottom: y1 as u32,
+        back: 1,
+    };
     unsafe {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let init = D3D11_SUBRESOURCE_DATA {
-            pSysMem: bgra.as_ptr() as *const c_void,
-            SysMemPitch: w * 4,
-            SysMemSlicePitch: 0,
-        };
-        let mut tex = None;
-        dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex))
-            .map_err(|e| format!("cursor CreateTexture2D: {e}"))?;
-        let tex = tex.ok_or("null cursor tex")?;
-        let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
-        let mut view = None;
-        vdev.CreateVideoProcessorInputView(&tex, vpenum, &view_desc, Some(&mut view))
-            .map_err(|e| format!("cursor InputView: {e}"))?;
-        Ok((tex, view.ok_or("null cursor view")?))
+        ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, comp, 0, Some(&bx));
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_err() {
+            return;
+        }
+        scratch.resize(bw * bh * 4, 0);
+        let src = mapped.pData as *const u8;
+        for row in 0..bh {
+            std::ptr::copy_nonoverlapping(
+                src.add(row * mapped.RowPitch as usize),
+                scratch.as_mut_ptr().add(row * bw * 4),
+                bw * 4,
+            );
+        }
+        ctx.Unmap(staging, 0);
+    }
+    let ox = (x0 - cursor.x) as usize;
+    let oy = (y0 - cursor.y) as usize;
+    let cw = cursor.w as usize;
+    for row in 0..bh {
+        for col in 0..bw {
+            let c = ((oy + row) * cw + ox + col) * 4;
+            let a = cursor.pix[c + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let d = (row * bw + col) * 4;
+            for k in 0..3 {
+                let fg = cursor.pix[c + k] as u32;
+                let bg = scratch[d + k] as u32;
+                scratch[d + k] = ((fg * a + bg * (255 - a) + 127) / 255) as u8;
+            }
+            scratch[d + 3] = 255;
+        }
+    }
+    unsafe {
+        ctx.UpdateSubresource(comp, 0, Some(&bx), scratch.as_ptr() as *const c_void, (bw * 4) as u32, 0);
     }
 }
 
@@ -1126,9 +1144,9 @@ pub fn start_hw(
             is_async,
             provides_samples,
             out_buf_size,
-            vdev,
+            _vdev,
             vctx,
-            vpenum,
+            _vpenum,
             vp,
             prev_vp,
             desktop_tex,
@@ -1140,8 +1158,8 @@ pub fn start_hw(
             prev_staging,
             src_w,
             src_h,
-            out_w,
-            out_h,
+            _out_w,
+            _out_h,
         ) = match setup {
             Ok(v) => v,
             Err(e) => {
@@ -1265,6 +1283,37 @@ pub fn start_hw(
         // Desktop Duplication recovery state. The old duplication MUST be released
         // before DuplicateOutput can succeed again, so keep it in an Option.
         let mut dupl = Some(dupl);
+        // `clean_tex` holds the raw desktop; `desktop_tex` (what both video processors
+        // read) gets clean + cursor composited each time something changes.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { desktop_tex.GetDesc(&mut desc) };
+        let clean_tex = unsafe {
+            let mut t = None;
+            let _ = dev.CreateTexture2D(&desc, None, Some(&mut t));
+            t
+        };
+        let cursor_staging = unsafe {
+            let sdesc = D3D11_TEXTURE2D_DESC {
+                Width: CURSOR_MAX,
+                Height: CURSOR_MAX,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            let _ = dev.CreateTexture2D(&sdesc, None, Some(&mut t));
+            t
+        };
+        let (Some(clean_tex), Some(cursor_staging)) = (clean_tex, cursor_staging) else {
+            failed_flag.store(true, Ordering::Relaxed);
+            return;
+        };
+        let mut cursor_scratch = Vec::new();
         let mut last_new_frame = Instant::now();
         let mut last_recreate = Instant::now();
         let mut lost_since: Option<Instant> = None;
@@ -1286,13 +1335,13 @@ pub fn start_hw(
                         && let Ok(tex) = r.cast::<ID3D11Texture2D>()
                     {
                         unsafe {
-                            ctx.CopyResource(&desktop_tex, &tex);
+                            ctx.CopyResource(&clean_tex, &tex);
                         }
                         dirty = true;
                         last_new_frame = Instant::now();
                     }
                     let d = dupl.as_ref().unwrap();
-                    if !cfg.hide_cursor && cursor.update(d, &info, &dev, &vdev, &vpenum) {
+                    if !cfg.hide_cursor && cursor.update(d, &info) {
                         dirty = true;
                     }
                     let _ = unsafe { d.ReleaseFrame() };
@@ -1340,6 +1389,20 @@ pub fn start_hw(
                 if has_blitted {
                     ring_idx = (ring_idx + 1) % RING;
                 }
+                unsafe {
+                    ctx.CopyResource(&desktop_tex, &clean_tex);
+                }
+                if !cfg.hide_cursor && cursor.visible {
+                    blend_cursor(
+                        &ctx,
+                        &desktop_tex,
+                        &cursor_staging,
+                        &cursor,
+                        src_w,
+                        src_h,
+                        &mut cursor_scratch,
+                    );
+                }
                 let (_, oview) = &nv12_pool[ring_idx];
                 unsafe {
                     let mut streams = [
@@ -1350,34 +1413,7 @@ pub fn start_hw(
                         },
                         D3D11_VIDEO_PROCESSOR_STREAM::default(),
                     ];
-                    let mut count = 1usize;
-                    if !cfg.hide_cursor
-                        && cursor.visible
-                        && let Some(cview) = &cursor.view
-                    {
-                        let sx = out_w as f64 / src_w.max(1) as f64;
-                        let sy = out_h as f64 / src_h.max(1) as f64;
-                        let dst = RECT {
-                            left: (cursor.x as f64 * sx).round() as i32,
-                            top: (cursor.y as f64 * sy).round() as i32,
-                            right: ((cursor.x + cursor.w as i32) as f64 * sx).round() as i32,
-                            bottom: ((cursor.y + cursor.h as i32) as f64 * sy).round() as i32,
-                        };
-                        vctx.VideoProcessorSetStreamFrameFormat(
-                            &vp,
-                            1,
-                            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                        );
-                        vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 1, false);
-                        vctx.VideoProcessorSetStreamDestRect(&vp, 1, true, Some(&dst));
-                        vctx.VideoProcessorSetStreamAlpha(&vp, 1, true, 1.0);
-                        streams[1] = D3D11_VIDEO_PROCESSOR_STREAM {
-                            Enable: true.into(),
-                            pInputSurface: std::mem::ManuallyDrop::new(Some(cview.clone())),
-                            ..Default::default()
-                        };
-                        count = 2;
-                    }
+                    let count = 1usize;
                     let _ = vctx.VideoProcessorBlt(&vp, oview, frame_num as u32, &streams[..count]);
                     for s in &mut streams[..count] {
                         let _ = std::mem::ManuallyDrop::take(&mut s.pInputSurface);
