@@ -1217,6 +1217,43 @@ pub fn filmstrip(clip: &Part) -> Strip {
     let path = clip.path.clone();
     let duration = ((clip.end - clip.start) as f64 / 1000.).max(0.2);
     thread::spawn(move || {
+        if duration > 90.0 {
+            // Long clips: a single pass would decode the whole file (minutes of CPU for an
+            // hour-long clip, starving playback). Seek to 12 spots and grab one frame each.
+            for i in 0..12 {
+                let Some(dest) = target.upgrade() else {
+                    return;
+                };
+                let at = duration * (i as f64 + 0.5) / 12.0;
+                if let Ok(mut child) = tool("ffmpeg")
+                    .args(["-v", "error", "-noaccurate_seek", "-ss", &format!("{at:.2}"), "-i"])
+                    .arg(&path)
+                    .args([
+                        "-an",
+                        "-sn",
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=192:108:flags=fast_bilinear,format=bgra",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut pipe) = child.stdout.take()
+                        && let Some(pic) = frame(&mut pipe, 192, 108)
+                    {
+                        dest.lock().unwrap().push(pic);
+                        touch_state();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            return;
+        }
         // Extract all 12 filmstrip thumbnails in a single fast ffmpeg pass instead of 12 spawns.
         let rate = (12.0 / duration).clamp(0.05, 30.0);
         if let Ok(mut child) = tool("ffmpeg")
