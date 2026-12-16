@@ -20,6 +20,7 @@ mod feedback;
 mod import;
 mod media;
 mod platform;
+mod thumbs;
 mod tray;
 mod ui;
 mod updater;

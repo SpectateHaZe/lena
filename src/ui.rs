@@ -3051,12 +3051,7 @@ impl Studio {
                     }
                 }))
                 .when(p.has_thumb(), |d| {
-                    d.child(
-                        img(thumb_path)
-                            .w_full()
-                            .h_full()
-                            .object_fit(ObjectFit::Cover),
-                    )
+                    d.child(crate::thumbs::thumb(thumb_path, crate::thumbs::Fit::Cover, 10.))
                 })
                 .when(!p.has_thumb(), |d| {
                     d.child(
@@ -5785,10 +5780,11 @@ impl Studio {
             && clip.thumb_path().exists()
         {
             viewer = viewer.child(
-                img(clip.thumb_path())
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
+                div().absolute().size_full().child(crate::thumbs::thumb(
+                    clip.thumb_path(),
+                    crate::thumbs::Fit::Contain,
+                    0.,
+                )),
             );
         } else {
             viewer = viewer
@@ -6790,9 +6786,13 @@ impl Studio {
             if let Some((_, frames)) = &self.strip
                 && let Some(pic) = frames.lock().unwrap().get(index).cloned()
             {
-                return img(pic);
+                return div()
+                    .overflow_hidden()
+                    .child(img(pic).size_full().object_fit(ObjectFit::Cover));
             }
-            img(p.thumb_path())
+            div()
+                .overflow_hidden()
+                .child(crate::thumbs::thumb(p.thumb_path(), crate::thumbs::Fit::Cover, 0.))
         };
 
         let timestamp = |t: i64| {
@@ -6821,10 +6821,7 @@ impl Studio {
                 .filter(|p| p.start <= t + 100)
             {
                 cell = cell.child(
-                    sample(p, t)
-                        .w_full()
-                        .h(px(42.))
-                        .object_fit(ObjectFit::Cover),
+                    sample(p, t).w_full().h(px(42.)),
                 );
             }
             strip = strip.child(cell);
@@ -7117,11 +7114,7 @@ impl Studio {
                     .shadow_lg()
                     .gap(px(4.))
                     .child(
-                        sample(p, t)
-                            .w_full()
-                            .h(px(92.))
-                            .rounded(px(6.))
-                            .object_fit(ObjectFit::Cover),
+                        sample(p, t).w_full().h(px(92.)).rounded(px(6.)),
                     )
                     .child(
                         row()
@@ -7320,6 +7313,7 @@ impl Render for Studio {
                 .map(|p| (p.path.clone(), media::filmstrip(p)));
         }
 
+        crate::thumbs::sweep(window);
         self.last_render = Instant::now();
         self.last_rev = STATE_REV.load(Ordering::Relaxed);
         LIVE_VISIBLE.store(
