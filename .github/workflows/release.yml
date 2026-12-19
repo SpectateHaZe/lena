@@ -32,7 +32,7 @@ jobs:
       - name: Build optimized lena.exe
         run: cargo build --release --locked
 
-      - name: Download FFmpeg essentials for portable bundle
+      - name: Build installer with FFmpeg
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -40,25 +40,14 @@ jobs:
           Expand-Archive -Path "ffmpeg-essentials.zip" -DestinationPath "ffmpeg-extract" -Force
           $binDir = Get-ChildItem -Path "ffmpeg-extract" -Recurse -Directory -Filter "bin" | Select-Object -First 1
           if (-not $binDir) { throw "Could not find FFmpeg bin directory" }
-          New-Item -ItemType Directory -Path "dist\stage\tools" -Force | Out-Null
-          Copy-Item "target\release\lena.exe" "dist\stage\lena.exe"
-          Copy-Item "target\release\lena.exe" "dist\lena.exe"
-          Copy-Item (Join-Path $binDir.FullName "ffmpeg.exe") "dist\stage\tools\ffmpeg.exe"
-          Copy-Item (Join-Path $binDir.FullName "ffprobe.exe") "dist\stage\tools\ffprobe.exe"
-          Copy-Item (Join-Path $binDir.FullName "ffplay.exe") "dist\stage\tools\ffplay.exe"
-          Copy-Item "LICENSE" "dist\stage\LICENSE.txt"
-
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $zipPath = "dist\Lena-$tag-windows-x64.zip"
-          Compress-Archive -Path "dist\stage\*" -DestinationPath $zipPath -Force
-
-          $exeHash = (Get-FileHash "dist\lena.exe" -Algorithm SHA256).Hash.ToLower()
-          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          $zipName = Split-Path $zipPath -Leaf
-          @(
-            "$exeHash  lena.exe"
-            "$zipHash  $zipName"
-          ) | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+          New-Item -ItemType Directory -Path tools -Force | Out-Null
+          Copy-Item "$($binDir.FullName)\*.exe" tools
+          Copy-Item "$($binDir.Parent.FullName)\LICENSE" tools
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
+          }
+          .\scripts\package.ps1 -Tag "${{ inputs.tag || github.ref_name }}"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -67,13 +56,11 @@ jobs:
           name: Lena ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           body: |
-            ### Quick Install (Windows 11 x64)
-            1. Download **`Lena-${{ inputs.tag || github.ref_name }}-windows-x64.zip`** below.
-            2. Extract anywhere (e.g. `Desktop\Lena` or `Documents\Lena`).
-            3. Run **`lena.exe`** — future updates download and install automatically inside the app.
-
-            *(The standalone `lena.exe` and `SHA256SUMS.txt` assets are used by Lena's built-in auto-updater.)*
+            ### Install Lena on Windows
+            Download and run **Setup-Lena-${{ inputs.tag || github.ref_name }}-x64.exe**.
+            Quit Lena from the tray first. Setup keeps your clips and settings.
+            The smaller lena.exe and SHA256SUMS.txt are for automatic updates.
           files: |
+            dist/Setup-Lena-*-x64.exe
             dist/lena.exe
-            dist/Lena-*-windows-x64.zip
             dist/SHA256SUMS.txt

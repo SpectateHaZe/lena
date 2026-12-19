@@ -343,6 +343,9 @@ fn main() {
         thread::sleep(Duration::from_millis(50));
     }
     let Some(_instance) = instance else {
+        if !just_updated && !std::env::args().any(|a| a == "--background") {
+            tray::open_existing();
+        }
         return;
     };
     updater::cleanup_stale_files();

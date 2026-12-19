@@ -13,11 +13,12 @@
 ## Download & Install (Windows 11 x64)
 
 1. Go to the [**Latest Release**](https://github.com/SpectateHaZe/lena/releases/latest).
-2. Download **`Lena-v*-windows-x64.zip`**.
-3. Extract the folder anywhere (e.g., `Documents\Lena` or `Desktop\Lena`).
-4. Double-click **`lena.exe`**.
+2. Download **Setup-Lena-v*-x64.exe**. Quit any running copy from the system tray.
+3. Run Setup and open Lena from the Start menu. FFmpeg is included.
 
-No installer, no account, no cloud upload, no bloat. **Auto-updates are built in** — when a new version ships, Lena notifies you in the sidebar and updates `lena.exe` in place (SHA-256 verified) with one click.
+Setup installs under %LOCALAPPDATA%\Programs\Lena for your Windows account. It keeps existing clips, settings and startup preferences. Uninstall from Windows Settings under Installed apps. Your library stays on disk.
+
+**Trim a clip** by choosing **Trim clip**, dragging the two handles or using **Start here** and **End here**, then choosing **Save trim as copy**. The copy appears in your Library as an MP4. Use **Export MP4** for a shareable file with your crop and size settings.
 
 ---
 
@@ -61,7 +62,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-To package a release locally (zip + standalone `lena.exe` + `SHA256SUMS.txt`):
+To package locally, install Inno Setup 6 and put the FFmpeg executables and their LICENSE in the tools directory.
 
 ```powershell
 .\scripts\release.ps1
@@ -73,4 +74,4 @@ Pushing a tag (`git tag v0.2.0; git push origin v0.2.0`) also triggers [`.github
 
 ## License
 
-Source code is licensed under [MIT](LICENSE). Portable releases bundle [Gyan FFmpeg Essentials](https://www.gyan.dev/ffmpeg/builds/) as external executables under their respective licenses.
+Source code is licensed under [MIT](LICENSE). Windows installers bundle [Gyan FFmpeg Essentials](https://www.gyan.dev/ffmpeg/builds/) as external executables under their respective licenses.

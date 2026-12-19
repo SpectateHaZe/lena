@@ -122,6 +122,8 @@ unsafe extern "system" {
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn SendMessageTimeoutW(
         hwnd: isize,
@@ -229,6 +231,22 @@ fn main_window() -> isize {
 pub fn hidden() -> bool {
     let hwnd = main_window();
     hwnd != 0 && unsafe { IsWindowVisible(hwnd) == 0 }
+}
+
+// A shortcut should open the running tray instance instead of silently exiting.
+pub fn open_existing() {
+    let name = wide("LenaTray");
+    unsafe {
+        let hwnd = FindWindowW(name.as_ptr(), name.as_ptr());
+        if hwnd != 0 {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                AllowSetForegroundWindow(pid);
+                PostMessageW(hwnd, WM_APP_TRAY, 0, WM_LBUTTONUP as isize);
+            }
+        }
+    }
 }
 
 pub fn show_main() {

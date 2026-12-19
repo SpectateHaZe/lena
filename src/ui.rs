@@ -500,6 +500,32 @@ struct Visit {
     only_imported: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SeekTrack {
+    left: f32,
+    width: f32,
+    start: i64,
+    length: i64,
+    resume: bool,
+}
+
+impl SeekTrack {
+    fn time(self, mouse: f32) -> i64 {
+        let ratio = ((mouse - self.left) / self.width.max(1.)).clamp(0., 1.);
+        self.start + (ratio as f64 * self.length as f64).round() as i64
+    }
+
+    fn handle(self, mouse: f32, a: i64, b: i64) -> u8 {
+        let distance = |t| {
+            if t < self.start || t > self.start + self.length { return f32::INFINITY; }
+            let x = (t - self.start) as f32 * self.width / self.length.max(1) as f32;
+            (mouse - self.left - x).abs()
+        };
+        let (l, r) = (distance(a), distance(b));
+        if l.min(r) > 16. { 3 } else if l <= r { 1 } else { 2 }
+    }
+}
+
 struct Studio {
     monitors: Vec<(u32, u32)>,
     mics: Arc<Mutex<Vec<platform::AudioDevice>>>,
@@ -552,6 +578,10 @@ struct Studio {
     hover: Option<i64>,
     anchor: i64,
     drag: u8,
+    track: Option<SeekTrack>,
+    last_scrub: Instant,
+    drag_origin: f32,
+    trimming: bool,
     filter: String,
     entered: Instant,
     last_render: Instant,
@@ -856,6 +886,9 @@ impl Studio {
         self.checked.clear();
         self.creating = false;
         self.wheel = None;
+        self.track = None;
+        self.drag = 0;
+        self.trimming = false;
         self.search = false;
         self.edit = None;
         self.confirm_delete = None;
@@ -1066,13 +1099,24 @@ impl Studio {
         );
     }
 
-    fn save(&mut self, keep: bool) {
+    fn save(&mut self, mode: media::SaveMode) {
         let mut s = self.data.lock().unwrap();
         let parts = self.parts(&s);
         s.aspect = self.prefs.aspect;
         s.quality = self.prefs.quality;
         s.target_mb = self.prefs.target_mb;
-        s.export_title = self.selected.as_ref().map(|p| self.display_name(p));
+        if mode == media::SaveMode::Trim && self.b - self.a < 200 {
+            s.notice = "Select at least 0.2 seconds to trim".into();
+            return;
+        }
+        if matches!(self.cut, Some((_, 0))) {
+            s.notice = "Finish the cut before saving".into();
+            return;
+        }
+        s.export_title = self.selected.as_ref().map(|p| {
+            let name = self.display_name(p);
+            if mode == media::SaveMode::Trim { format!("{name} - Trim") } else { name }
+        });
         media::export(
             &mut s,
             self.data.clone(),
@@ -1081,8 +1125,7 @@ impl Studio {
             self.b,
             self.cut,
             self.vol,
-            keep,
-            false,
+            mode,
         );
     }
 
@@ -1211,6 +1254,20 @@ impl Studio {
         };
         if let Some(t) = point {
             self.seek(t, false);
+        }
+    }
+
+    fn begin_seek(&mut self, track: SeekTrack, mouse: f32, handles: bool) {
+        self.track = Some(track);
+        self.drag_origin = mouse;
+        self.last_scrub = Instant::now();
+        self.anchor = if handles { track.start } else { 0 };
+        self.drag = if handles { track.handle(mouse, self.a, self.b) } else { 3 };
+        if self.drag != 3 {
+            self.trimming = true;
+            self.scrub(if self.drag == 1 { self.a } else { self.b });
+        } else {
+            self.scrub(track.time(mouse));
         }
     }
 
@@ -5414,7 +5471,7 @@ impl Studio {
                             ))
                             .child(setting_row(
                                 "GitHub repository",
-                                "Releases, changelog, and portable downloads for friends",
+                                "Releases, changelog, and Windows installer",
                                 row()
                                     .gap(px(8.))
                                     .child(
@@ -5909,7 +5966,9 @@ impl Studio {
             let measured = bounds.clone();
             let seekbar = div()
                 .w_full()
-                .h(px(14.))
+                .h(px(34.))
+                .flex_shrink_0()
+                .occlude()
                 .cursor_pointer()
                 .child(
                     canvas(
@@ -5917,7 +5976,7 @@ impl Studio {
                         move |b, _, win, _| {
                             let width = f32::from(b.size.width).max(1.);
                             measured.set((b.origin.x.into(), width));
-                            let origin = b.origin + point(px(0.), px(5.));
+                            let origin = b.origin + point(px(0.), px(15.));
                             win.paint_quad(
                                 gpui::fill(
                                     Bounds::new(origin, size(px(width), px(3.5))),
@@ -5950,8 +6009,9 @@ impl Studio {
                     MouseButton::Left,
                     cx.listener(move |u, e: &MouseDownEvent, _, cx| {
                         let (x, w) = bounds.get();
-                        let fraction = ((f32::from(e.position.x) - x) / w).clamp(0., 1.);
-                        u.seek(first + ((end - first) as f32 * fraction) as i64, !play);
+                        cx.stop_propagation();
+                        u.begin_seek(SeekTrack { left: x, width: w, start: first,
+                            length: end - first, resume: !play }, e.position.x.into(), false);
                         cx.notify();
                     }),
                 );
@@ -5961,7 +6021,7 @@ impl Studio {
                     div()
                         .absolute()
                         .top_0()
-                        .bottom(px(52.))
+                        .bottom(px(74.))
                         .w_full()
                         .cursor_pointer()
                         .flex()
@@ -5996,9 +6056,9 @@ impl Studio {
                         .w_full()
                         .bg(rgba(0x090a0cd6))
                         .px(px(16.))
-                        .pt(px(6.))
+                        .pt(px(2.))
                         .pb(px(8.))
-                        .gap(px(4.))
+                        .gap_0()
                         .child(seekbar)
                         .child(
                             row()
@@ -6786,6 +6846,15 @@ impl Studio {
         let width = (w - deck_pad * 2.).max(240.);
         let x = |t: i64| px((((t - start) as f32 / length as f32).clamp(0., 1.)) * width);
 
+        // Measure the deck in window coordinates. The ruler, overview and strip share its width.
+        let bounds = std::rc::Rc::new(std::cell::Cell::new((SIDEBAR_W + deck_pad, width)));
+        let measured = bounds.clone();
+        let track_at = move |start, length| {
+            let (left, width) = bounds.get();
+            SeekTrack { left, width, start, length, resume: false }
+        };
+        let overview_at = track_at.clone();
+        let ruler_at = track_at.clone();
         let mut strip = div()
             .relative()
             .w_full()
@@ -6876,7 +6945,11 @@ impl Studio {
         .bottom_0()
         .w_full()
         .h(px(21.));
-        strip = strip.child(waveform);
+        strip = strip.child(waveform).child(
+            canvas(|_, _, _| (), move |b, _, _, _| {
+                measured.set((b.origin.x.into(), b.size.width.into()));
+            }).absolute().size_full()
+        );
 
         let mut sessions: Vec<(i64, i64, u32)> = vec![];
         for p in parts {
@@ -6894,7 +6967,8 @@ impl Studio {
         let overview = div()
             .w_full()
             .relative()
-            .h(px(12.))
+            .h(px(26.))
+            .py(px(6.))
             .rounded(px(4.))
             .bg(rgb(CANVAS))
             .border_1()
@@ -6936,13 +7010,16 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |u, e: &MouseDownEvent, _, cx| {
-                    let ratio =
-                        ((f32::from(e.position.x) - SIDEBAR_W - deck_pad) / width).clamp(0., 1.);
-                    u.seek(first + (ratio * span as f32) as i64, false);
+                    u.begin_seek(overview_at(first, span), e.position.x.into(), false);
                     cx.notify();
                 }),
             );
 
+        // Dim discarded footage, leaving the kept range clear.
+        for (left, right) in [(start, self.a), (self.b, start + length)] {
+            strip = strip.child(div().absolute().h_full().left(x(left))
+                .w(x(right) - x(left)).bg(rgba(0x050511a8)));
+        }
         // Trim range highlight + grab handles
         strip = strip.child(
             div()
@@ -6958,7 +7035,7 @@ impl Studio {
         for (index, t) in [self.a, self.b].into_iter().enumerate() {
             if t >= start && t <= start + length {
                 let grabbed = self.drag as usize == index + 1;
-                let grip = if grabbed { 13. } else { 9. };
+                let grip = if grabbed { 16. } else { 13. };
                 strip = strip.child(
                     div()
                         .absolute()
@@ -6993,12 +7070,7 @@ impl Studio {
                 .bg(rgb(TEXT)),
         );
 
-        let time_at = move |p: Pixels| {
-            start
-                + (((f32::from(p) - SIDEBAR_W - deck_pad) / width).clamp(0., 1.) * length as f32)
-                    as i64
-        };
-
+        let lane = track_at.clone();
         strip = strip
             .on_scroll_wheel(cx.listener(move |u, e: &ScrollWheelEvent, _, cx| {
                 let dy = f32::from(e.delta.pixel_delta(px(24.)).y);
@@ -7012,26 +7084,12 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |u, e: &MouseDownEvent, _, cx| {
-                    let t = time_at(e.position.x);
-                    let margin = (10. * length as f32 / width) as i64;
-                    u.anchor = start;
-                    u.drag = if (t - u.a).abs() < margin {
-                        1
-                    } else if (t - u.b).abs() < margin {
-                        2
-                    } else {
-                        3
-                    };
-                    u.scrub(t);
+                    u.begin_seek(lane(start, length), e.position.x.into(), true);
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(move |u, e: &MouseMoveEvent, _, cx| {
-                let t = time_at(e.position.x);
-                u.hover = Some(t);
-                if u.drag != 0 && e.pressed_button == Some(MouseButton::Left) {
-                    u.scrub(t);
-                }
+                u.hover = Some(track_at(start, length).time(e.position.x.into()));
                 cx.notify();
             }));
 
@@ -7166,13 +7224,30 @@ impl Studio {
             format!("{:.1}s", (self.b - self.a).max(0) as f64 / 1000.)
         };
 
+        let changed = self.selected.is_some() && (self.a > first || self.b < end);
+        let trimming = self.trimming || changed || self.cut.is_some();
         let mut footer = row()
             .gap(px(6.))
+            .child(tonal_btn(if trimming { "Reset trim" } else { "Trim clip" }, trimming,
+                move |u| {
+                    if trimming {
+                        u.a = if u.selected.is_some() { first } else { (end - 30000).max(first) };
+                        u.b = end;
+                        u.cut = None;
+                        u.trimming = false;
+                    } else {
+                        u.trimming = true;
+                        u.live = false;
+                        u.wheel = Some(if u.selected.is_some() { span } else { length });
+                        u.seek(pos.clamp(u.a, u.b), false);
+                    }
+                }, cx))
             .child(tonal_btn(
-                "Set in",
+                "Start here",
                 false,
                 move |u| {
                     u.live = false;
+                    u.trimming = true;
                     u.a = pos.min(u.b - 100);
                     u.clamp_cut();
                     u.seek(u.a, false);
@@ -7180,10 +7255,11 @@ impl Studio {
                 cx,
             ))
             .child(tonal_btn(
-                "Set out",
+                "End here",
                 false,
                 move |u| {
                     u.live = false;
+                    u.trimming = true;
                     u.b = pos.max(u.a + 100);
                     u.clamp_cut();
                     u.seek(u.b - 50, false);
@@ -7230,7 +7306,7 @@ impl Studio {
             ))
             .child(fill());
 
-        if let Some(p) = still {
+        if let Some(p) = still && w > 1000. {
             footer = footer.child(ghost_btn(
                 "Save frame",
                 false,
@@ -7241,10 +7317,15 @@ impl Studio {
         if parts.is_empty() {
             footer = footer.opacity(0.4);
         }
-        if self.selected.is_none() {
-            footer = footer.child(tonal_btn("Save clip", false, |u| u.save(true), cx));
+        if self.selected.is_none() && !trimming {
+            footer = footer.child(tonal_btn("Save MKV", false, |u| u.save(media::SaveMode::Raw), cx));
         }
-        footer = footer.child(primary_btn("Export MP4", 0xe74e, |u| u.save(false), cx));
+        if trimming {
+            footer = footer.child(tonal_btn("Export MP4", false, |u| u.save(media::SaveMode::Export), cx))
+                .child(primary_btn("Save trim as copy", 0xe74e, |u| u.save(media::SaveMode::Trim), cx));
+        } else {
+            footer = footer.child(primary_btn("Export MP4", 0xe74e, |u| u.save(media::SaveMode::Export), cx));
+        }
 
         let deck = col()
             .flex_shrink_0()
@@ -7255,6 +7336,8 @@ impl Studio {
             .border_t_1()
             .border_color(hairline())
             .child(controls)
+            .when(trimming, |d| d.child(row().child(muted("Drag the handles to trim. Saving a copy keeps the original unchanged."))
+                .child(fill()).child(label(format!("{}  -  {}", timestamp(self.a), timestamp(self.b))))))
             .child({
                 let mut ruler = div().relative().h(px(20.)).w_full();
                 let n = (width / 135.).floor().max(1.) as i64;
@@ -7283,7 +7366,11 @@ impl Studio {
                         );
                     }
                 }
-                ruler
+                ruler.cursor_pointer().on_mouse_down(MouseButton::Left,
+                    cx.listener(move |u, e: &MouseDownEvent, _, cx| {
+                        u.begin_seek(ruler_at(start, length), e.position.x.into(), false);
+                        cx.notify();
+                    }))
             })
             .child(timeline)
             .when(self.selected.is_none() && !parts.is_empty(), |d| {
@@ -7470,6 +7557,18 @@ impl Render for Studio {
             .gap_0()
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|u, e: &MouseMoveEvent, _, cx| {
+                if let Some(track) = u.track {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        if (f32::from(e.position.x) - u.drag_origin).abs() >= 1. && u.last_scrub.elapsed() >= Duration::from_millis(16) {
+                            u.last_scrub = Instant::now();
+                            u.scrub(track.time(e.position.x.into()));
+                        }
+                    } else {
+                        u.track = None;
+                        u.drag = 0;
+                    }
+                    cx.notify();
+                }
                 if let Some((slot, track_top, track_h, thumb_h, grab)) = u.scroll_drag {
                     if e.pressed_button == Some(MouseButton::Left) {
                         let handle = u.scroll_handle(slot).clone();
@@ -7489,7 +7588,15 @@ impl Render for Studio {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|u, _, _, cx| {
+                cx.listener(|u, e: &MouseUpEvent, _, cx| {
+                    if let Some(track) = u.track.take() {
+                        let t = track.time(e.position.x.into());
+                        if track.resume {
+                            u.seek(t, true);
+                        } else if (f32::from(e.position.x) - u.drag_origin).abs() >= 1. {
+                            u.scrub(t);
+                        }
+                    }
                     let changed = u.drag != 0 || u.vol_drag || u.scroll_drag.is_some();
                     u.drag = 0;
                     u.scroll_drag = None;
@@ -7668,11 +7775,13 @@ impl Render for Studio {
                         "m" => u.mark(pos),
                         "i" if pos < u.b => {
                             u.live = false;
+                            u.trimming = true;
                             u.a = pos.min(u.b - 100);
                             u.clamp_cut();
                         }
                         "o" if pos > u.a => {
                             u.live = false;
+                            u.trimming = true;
                             u.b = pos.max(u.a + 100);
                             u.clamp_cut();
                         }
@@ -8008,6 +8117,10 @@ pub fn run(data: Shared) {
                         hover: None,
                         anchor: 0,
                         drag: 0,
+                        track: None,
+                        last_scrub: Instant::now(),
+                        drag_origin: 0.,
+                        trimming: false,
                         filter: String::new(),
                         entered: Instant::now(),
                         last_render: Instant::now(),
@@ -8057,6 +8170,18 @@ mod design_tests {
             "Yesterday"
         );
     }
+    #[test]
+    fn seek_uses_measured_bounds_and_nearest_handle() {
+        let track = super::SeekTrack { left: 340., width: 800., start: 2000, length: 4000, resume: false };
+        assert_eq!(track.time(120.), 2000);
+        assert_eq!(track.time(740.), 4000);
+        assert_eq!(track.time(1200.), 6000);
+        assert_eq!(track.handle(355., 2000, 6000), 1);
+        assert_eq!(track.handle(1125., 2000, 6000), 2);
+        assert_eq!(track.handle(740., 2000, 6000), 3);
+        assert_eq!(track.handle(748., 4000, 4050), 2);
+    }
+
     #[test]
     fn library_sizes_fit_supported_windows() {
         for w in [1080., 1260., 1440., 1920., 2560.] {

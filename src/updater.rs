@@ -310,12 +310,6 @@ fn select_exe_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("lena.exe"))
-        .or_else(|| {
-            assets.iter().find(|a| {
-                let n = a.name.to_ascii_lowercase();
-                n.starts_with("lena") && n.ends_with(".exe")
-            })
-        })
 }
 
 fn run_install(shared: &Shared, info: &ReleaseInfo, automatic: bool) -> Result<(), String> {

@@ -668,8 +668,7 @@ pub fn start(shared: Shared) {
                     end,
                     None,
                     [100; 4],
-                    !cfg.quick_mp4,
-                    true,
+                    if cfg.quick_mp4 { SaveMode::QuickMp4 } else { SaveMode::QuickRaw },
                 );
             }
             if !reason.is_empty() {
@@ -894,6 +893,9 @@ fn sanitize_filename(raw: &str) -> String {
     collapsed.chars().take(64).collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum SaveMode { Raw, QuickRaw, QuickMp4, Trim, Export }
+
 pub fn export(
     s: &mut State,
     shared: Shared,
@@ -902,9 +904,11 @@ pub fn export(
     b: i64,
     cut: Option<(i64, i64)>,
     vol: [u32; 4],
-    keep: bool,
-    quick: bool,
+    mode: SaveMode,
 ) {
+    let keep = matches!(mode, SaveMode::Raw | SaveMode::QuickRaw);
+    let quick = matches!(mode, SaveMode::QuickRaw | SaveMode::QuickMp4);
+    let trim = mode == SaveMode::Trim;
     parts.retain(|p| p.start < b && p.end > a);
     if parts.is_empty() || b <= a {
         s.notice = "Select recorded footage first".into();
@@ -912,13 +916,13 @@ pub fn export(
         touch_state();
         return;
     }
-    let crop = match if quick { 0 } else { s.aspect } {
+    let crop = match if quick || trim { 0 } else { s.aspect } {
         1 => Some("crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'"),
         2 => Some("crop='trunc(min(iw,ih)/2)*2':'trunc(min(iw,ih)/2)*2'"),
         _ => None,
     };
     let crf = ["18", "23", "28"][if quick { 1 } else { s.quality.min(2) }];
-    let target_mb = if keep || quick { 0 } else { s.target_mb };
+    let target_mb = if keep || quick || trim { 0 } else { s.target_mb };
     let custom_title = if quick { None } else { s.export_title.take() };
     let enc_cfg = s.cfg.clone();
     s.exporting += 1;
@@ -1178,22 +1182,24 @@ pub fn export(
                         .0;
                     let probe = if keep { Some((duration, streams)) } else { import::probe_media(&file) };
                     success = probe.is_some();
-                    if let Some((duration, streams)) = probe.filter(|_| keep || quick) {
+                    if let Some((duration, streams)) = probe.filter(|_| mode != SaveMode::Export) {
                         let p = Part {
                             path: file.clone(),
                             start: parts[0].start + start,
                             end: parts[0].start + start + duration,
                             app,
                             bytes: file.metadata().map_or(0, |m| m.len()),
-                            wave: parts
+                            wave: if trim { Vec::new() } else { parts
                                 .iter()
                                 .flat_map(|p| p.wave.iter().copied())
                                 .skip((start.max(0) / 40) as usize)
                                 .take((duration.max(0) as usize).div_ceil(40))
-                                .collect(),
+                                .collect() },
                             thumb: None,
                             meta: None,
-                            title: None,
+                            title: if trim {
+                                Some(custom_title.clone().unwrap_or_else(|| "Rewind trim".into()))
+                            } else { None },
                             imported: false,
                             streams,
                         };
@@ -1596,8 +1602,9 @@ mod tests {
                     Some((1500, 2400))
                 },
                 [100, 0, 80, 100],
-                keep,
-                aspect == 0 && !keep,
+                if keep { SaveMode::Raw } else if aspect == 0 {
+                    SaveMode::QuickMp4
+                } else { SaveMode::Export },
             );
             while shared.lock().unwrap().exporting > 0 {
                 thread::sleep(Duration::from_millis(50));
@@ -1654,14 +1661,23 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
         assert!(shared.lock().unwrap().preview.is_some());
+        export(&mut shared.lock().unwrap(), shared.clone(), parts.clone(), 500, 5100,
+            Some((1500, 2400)), [100; 4], SaveMode::Trim);
+        while shared.lock().unwrap().exporting > 0 {
+            thread::sleep(Duration::from_millis(50));
+        }
         let mut s = shared.lock().unwrap();
+        let saved = s.clips.last().unwrap();
+        assert_eq!(saved.start, 500);
+        assert!((saved.end - saved.start - 3700).abs() < 150);
+        assert!(parts.iter().all(|p| p.path.exists()));
         s.total_bytes = parts.iter().map(|p| p.bytes).sum();
         s.parts = parts;
         prune(&mut s, 100000000);
         assert!(s.parts.is_empty());
-        // Editor MP4 exports stay separate. Both saved clips survive pruning.
-        assert_eq!(scan(Path::new("Clips")).len(), 2);
-        assert_eq!(s.clips.len(), 2);
+        // Editor MP4 exports stay separate. Saved clips and the trimmed copy survive pruning.
+        assert_eq!(scan(Path::new("Clips")).len(), 3);
+        assert_eq!(s.clips.len(), 3);
     }
 }
 
