@@ -98,6 +98,7 @@ struct Config {
     privacy: Vec<String>,
     monitor: u32,
     auto_update: bool,
+    auto_install: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -135,6 +136,7 @@ impl Default for Config {
             privacy: vec![],
             monitor: 0,
             auto_update: true,
+            auto_install: false,
         }
     }
 }
@@ -169,6 +171,23 @@ struct Part {
     imported: bool,
     #[serde(default = "default_streams")]
     streams: u8,
+}
+impl State {
+    fn queue_clip(&mut self, secs: i64) {
+        if !self.cfg.enabled || self.closing {
+            self.notice = "Start recording to save a clip".into();
+            feedback::failed();
+        } else if matches!(self.status.as_str(), "Privacy pause" | "Low disk space")
+            || self.status.starts_with("Capture failed") {
+            self.notice = format!("Clip unavailable \u{b7} {}", self.status);
+            feedback::failed();
+        } else {
+            self.quick.push((now(), secs));
+            self.notice = format!("Saving the last {secs}s...");
+            feedback::saved();
+        }
+        touch_state();
+    }
 }
 impl Part {
     fn has_thumb(&self) -> bool {
@@ -212,7 +231,8 @@ fn scan(dir: &Path) -> Vec<Part> {
                     .unwrap_or_else(|| path.with_extension("jpg"));
                 part.thumb = expected.is_file().then_some(expected);
             } else {
-                part.path = path.with_extension("mkv");
+                let mp4 = part.path.extension().is_some_and(|x| x == "mp4");
+                part.path = path.with_extension(if mp4 { "mp4" } else { "mkv" });
             }
             if part.path.is_file() && part.end > part.start {
                 Some(part)

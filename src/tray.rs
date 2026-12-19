@@ -226,6 +226,11 @@ fn main_window() -> isize {
     found
 }
 
+pub fn hidden() -> bool {
+    let hwnd = main_window();
+    hwnd != 0 && unsafe { IsWindowVisible(hwnd) == 0 }
+}
+
 pub fn show_main() {
     let hwnd = main_window();
     if hwnd == 0 {

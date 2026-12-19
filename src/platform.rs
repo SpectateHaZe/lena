@@ -158,10 +158,11 @@ pub fn hotkeys(shared: Shared) {
             }
             while PeekMessageW(&mut m, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool() {
                 if let Some((_, secs)) = prev.get(m.wParam.0.wrapping_sub(1)) {
-                    shared.lock().unwrap().quick.push((now(), *secs));
+                    shared.lock().unwrap().queue_clip(*secs);
                 }
             }
-            thread::sleep(Duration::from_millis(40));
+            // Wake as soon as a shortcut arrives, even between config checks.
+            MsgWaitForMultipleObjects(None, false, 250, QS_HOTKEY);
         }
     });
 }

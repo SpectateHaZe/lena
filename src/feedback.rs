@@ -7,6 +7,14 @@ pub const SOUNDS: [&str; 5] = ["Off", "Ripple", "Pop", "Arcade", "Chime"];
 pub static SOUND: AtomicUsize = AtomicUsize::new(1);
 pub fn saved() {
     let mode = SOUND.load(Ordering::Relaxed);
+    play(mode);
+}
+pub fn failed() {
+    if SOUND.load(Ordering::Relaxed) != 0 {
+        play(5);
+    }
+}
+fn play(mode: usize) {
     if mode > 0 {
         std::thread::spawn(move || {
             let wav = tone(mode);
@@ -19,6 +27,7 @@ pub fn saved() {
 }
 fn tone(mode: usize) -> Vec<u8> {
     let notes: &[(f32, f32, f32)] = match mode {
+        5 => &[(0., 330., 0.17), (0.13, 196., 0.32)],
         2 => &[(0., 840., 0.10)],
         3 => &[(0., 523., 0.09), (0.072, 659., 0.09), (0.144, 1046., 0.15)],
         4 => &[(0., 784., 0.55), (0.05, 1175., 0.5), (0.095, 1568., 0.47)],

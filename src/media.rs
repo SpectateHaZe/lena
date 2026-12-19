@@ -651,8 +651,12 @@ pub fn start(shared: Shared) {
                     continue;
                 }
                 let end = s.parts.last().map_or(t, |p| p.end.min(t));
-                let parts = s.parts.clone();
-                if now() - end > 10000 {
+                let begin = end - n * 1000;
+                let first = s.parts.partition_point(|p| p.end <= begin);
+                let parts = s.parts[first..].to_vec();
+                if t - end > 10000 || parts.is_empty() {
+                    feedback::failed();
+                    touch_state();
                     s.notice = "No recent footage".into();
                     continue;
                 }
@@ -660,11 +664,12 @@ pub fn start(shared: Shared) {
                     &mut s,
                     shared.clone(),
                     parts,
-                    end - n * 1000,
+                    begin,
                     end,
                     None,
                     [100; 4],
                     !cfg.quick_mp4,
+                    true,
                 );
             }
             if !reason.is_empty() {
@@ -898,20 +903,23 @@ pub fn export(
     cut: Option<(i64, i64)>,
     vol: [u32; 4],
     keep: bool,
+    quick: bool,
 ) {
     parts.retain(|p| p.start < b && p.end > a);
     if parts.is_empty() || b <= a {
         s.notice = "Select recorded footage first".into();
+        if quick { feedback::failed(); }
+        touch_state();
         return;
     }
-    let crop = match s.aspect {
+    let crop = match if quick { 0 } else { s.aspect } {
         1 => Some("crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'"),
         2 => Some("crop='trunc(min(iw,ih)/2)*2':'trunc(min(iw,ih)/2)*2'"),
         _ => None,
     };
-    let crf = ["18", "23", "28"][s.quality.min(2)];
-    let target_mb = if keep { 0 } else { s.target_mb };
-    let custom_title = s.export_title.take();
+    let crf = ["18", "23", "28"][if quick { 1 } else { s.quality.min(2) }];
+    let target_mb = if keep || quick { 0 } else { s.target_mb };
+    let custom_title = if quick { None } else { s.export_title.take() };
     let enc_cfg = s.cfg.clone();
     s.exporting += 1;
     s.notice = "Saving…".into();
@@ -920,21 +928,32 @@ pub fn export(
         let id = now();
         let _ = fs::create_dir_all(&enc_cfg.clips_dir);
         let ext = if keep { "mkv" } else { "mp4" };
-        let file = if let Some(stem) = custom_title
-            .as_deref()
-            .map(sanitize_filename)
-            .filter(|s| !s.is_empty())
-        {
-            let mut candidate = enc_cfg.clips_dir.join(format!("{stem}.{ext}"));
-            let mut n = 2u32;
-            while candidate.exists() && n < 100 {
-                candidate = enc_cfg.clips_dir.join(format!("{stem} ({n}).{ext}"));
-                n += 1;
+        let stem = custom_title.as_deref().map(sanitize_filename)
+            .filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Lena-{id}"));
+        // Both formats share a thumbnail and metadata stem.
+        let mut n = 1u32;
+        let file = loop {
+            let name = if n == 1 { stem.clone() } else { format!("{stem} ({n})") };
+            let file = enc_cfg.clips_dir.join(format!("{name}.{ext}"));
+            n += 1;
+            if ["mkv", "mp4", "json", "jpg"].iter().any(|e| file.with_extension(e).exists()) {
+                continue;
             }
-            candidate
-        } else {
-            enc_cfg.clips_dir.join(format!("Lena-{id}.{ext}"))
+            match fs::File::create_new(&file) {
+                Ok(_) => break file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    let mut s = shared.lock().unwrap();
+                    s.exporting -= 1;
+                    s.notice = format!("Could not create clip: {e}");
+                    feedback::failed();
+                    touch_state();
+                    return;
+                }
+            }
         };
+        let mut success = false;
+        let mut indexed = true;
         let mut result = None;
         if let Some(path) = list(&parts) {
             let start = if keep { 0 } else { span(&parts, a) };
@@ -1143,7 +1162,6 @@ pub fn export(
                     .as_ref()
                     .is_ok_and(|o| o.status.success() && file.metadata().is_ok_and(|m| m.len() > 1000))
             {
-                let _ = fs::remove_file(&file);
                 output = build_export("libx264").output();
             }
             let _ = fs::remove_file(path);
@@ -1158,16 +1176,19 @@ pub fn export(
                         .max_by_key(|(_, duration)| *duration)
                         .unwrap()
                         .0;
-                    if keep {
+                    let probe = if keep { Some((duration, streams)) } else { import::probe_media(&file) };
+                    success = probe.is_some();
+                    if let Some((duration, streams)) = probe.filter(|_| keep || quick) {
                         let p = Part {
                             path: file.clone(),
-                            start: parts[0].start,
-                            end: parts[0].start + duration,
+                            start: parts[0].start + start,
+                            end: parts[0].start + start + duration,
                             app,
-                            bytes: file.metadata().unwrap().len(),
+                            bytes: file.metadata().map_or(0, |m| m.len()),
                             wave: parts
                                 .iter()
                                 .flat_map(|p| p.wave.iter().copied())
+                                .skip((start.max(0) / 40) as usize)
                                 .take((duration.max(0) as usize).div_ceil(40))
                                 .collect(),
                             thumb: None,
@@ -1180,7 +1201,7 @@ pub fn export(
                         if !extract_clip_thumb(&file, &thumb_dst, duration) {
                             let _ = fs::copy(parts[0].thumb_path(), &thumb_dst);
                         }
-                        p.save();
+                        indexed = fs::write(p.meta_path(), serde_json::to_vec(&p).unwrap()).is_ok();
                         result = Some(p);
                     }
                 } else {
@@ -1189,23 +1210,28 @@ pub fn export(
                 }
             }
         }
+        if !success { let _ = fs::remove_file(&file); }
+        let copied = success && enc_cfg.auto_copy && feedback::copy(&file);
         let mut s = shared.lock().unwrap();
         s.exporting -= 1;
         if let Some(p) = result {
             s.clips.push(p);
         }
-        if file.exists() {
-            let copied = enc_cfg.auto_copy && feedback::copy(&file);
+        if success {
             s.last_saved = Some(file.clone());
-            feedback::saved();
-            s.notice = if copied {
-                format!("Saved & copied   ·   {}", file.display())
+            if !indexed { feedback::failed(); } else if !quick { feedback::saved(); }
+            let name = file.file_name().unwrap().to_string_lossy();
+            s.notice = if !indexed {
+                format!("Saved · Library index failed · {name}")
+            } else if copied {
+                format!("Saved & copied   ·   {name}")
             } else {
-                format!("Saved   ·   {}", file.display())
+                format!("Saved   ·   {name}")
             };
         } else {
             s.last_saved = None;
-            s.notice = "Export failed · see export.log".into();
+            feedback::failed();
+            s.notice = "Clip failed · check storage and export.log".into();
         }
         touch_state();
     });
@@ -1556,7 +1582,8 @@ mod tests {
         }
         assert!(shared.lock().unwrap().notice.contains(".png"));
         for (keep, aspect) in [(true, 0), (false, 0), (false, 1), (false, 2)] {
-            shared.lock().unwrap().aspect = aspect;
+            // A hotkey must ignore crop settings left by the editor.
+            shared.lock().unwrap().aspect = if !keep && aspect == 0 { 2 } else { aspect };
             export(
                 &mut shared.lock().unwrap(),
                 shared.clone(),
@@ -1570,6 +1597,7 @@ mod tests {
                 },
                 [100, 0, 80, 100],
                 keep,
+                aspect == 0 && !keep,
             );
             while shared.lock().unwrap().exporting > 0 {
                 thread::sleep(Duration::from_millis(50));
@@ -1579,6 +1607,11 @@ mod tests {
                 "{:?}",
                 fs::read_to_string("export.log")
             );
+            if !keep && aspect == 0 {
+                let clips = scan_clips(Path::new("Clips"));
+                assert_eq!(clips.len(), 2);
+                assert!(clips.iter().any(|p| p.streams == 1 && p.path.ends_with(shared.lock().unwrap().last_saved.as_ref().unwrap())));
+            }
             if !keep {
                 let path = fs::read_dir("Clips")
                     .unwrap()
@@ -1626,7 +1659,9 @@ mod tests {
         s.parts = parts;
         prune(&mut s, 100000000);
         assert!(s.parts.is_empty());
-        assert_eq!(scan(Path::new("Clips")).len(), 1);
+        // Editor MP4 exports stay separate. Both saved clips survive pruning.
+        assert_eq!(scan(Path::new("Clips")).len(), 2);
+        assert_eq!(s.clips.len(), 2);
     }
 }
 

@@ -588,7 +588,7 @@ fn fast_probe_mp4(path: &Path) -> Option<(i64, u8)> {
     (has_video && duration_ms >= 200).then_some((duration_ms, audio_streams))
 }
 
-fn probe_media(path: &Path) -> Option<(i64, u8)> {
+pub(crate) fn probe_media(path: &Path) -> Option<(i64, u8)> {
     if let Some(res) = fast_probe_mp4(path) {
         return Some(res);
     }

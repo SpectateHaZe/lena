@@ -11,8 +11,8 @@ const ELEVATED: u32 = 0x1a182b; // floating overlays: command palette, import sh
 // Four-tier text hierarchy (subtle lavender-tinted silver for cohesion on midnight indigo)
 const TEXT: u32 = 0xf2effb; // primary titles, active labels, values
 const TEXT_2: u32 = 0xa8a3c2; // secondary labels, descriptions, nav text
-const DIM: u32 = 0x716b8e; // metadata, timestamps, file sizes, section headers
-const MUTED: u32 = 0x4b4666; // placeholders, disabled hints, minor ticks
+const DIM: u32 = 0x968fb2; // metadata, timestamps, file sizes, section headers
+const MUTED: u32 = 0x827c9e; // placeholders, disabled hints, minor ticks
 
 // Semantic studio tokens
 const LIVE_RED: u32 = 0xef4444;
@@ -1082,6 +1082,7 @@ impl Studio {
             self.cut,
             self.vol,
             keep,
+            false,
         );
     }
 
@@ -1234,7 +1235,8 @@ impl Studio {
     // Unified Frameless Studio Titlebar
     // -------------------------------------------------------------------------
     fn titlebar(&self, s: &State, window: &Window, cx: &mut Context<Self>) -> Div {
-        let recording_active = s.cfg.enabled && s.live.is_some();
+        let recording_active = s.cfg.enabled && s.parts.last().is_some_and(|p| now().abs_diff(p.end) < 6000)
+            && !matches!(s.status.as_str(), "Privacy pause" | "Low disk space" | "Paused");
         let can_back = !self.back.is_empty();
         let can_fwd = !self.forward.is_empty();
         let is_max = window.is_maximized();
@@ -1409,7 +1411,7 @@ impl Studio {
                                         .text_color(rgb(DIM))
                                         .max_w(px(110.))
                                         .truncate()
-                                        .child(s.status.clone()),
+                                        .child(if s.exporting + s.quick.len() > 0 { format!("Saving ({})", s.exporting + s.quick.len()) } else { s.status.clone() }),
                                 )
                             }),
                     )
@@ -2048,14 +2050,18 @@ impl Studio {
                             .cursor_pointer()
                             .child(
                                 row()
-                                    .child(label("Rewind buffer"))
+                                    .child(label("Rewind"))
                                     .child(fill())
                                     .child(
                                         div()
                                             .font_family("Consolas")
                                             .text_size(px(11.))
                                             .text_color(rgb(TEXT_2))
-                                            .child(format!("{used_gb:.1} / {} GB", s.cfg.gb)),
+                                            .child(if used_gb < 1. {
+                                                format!("{:.0} MB / {} GB", s.total_bytes as f64 / 1e6, s.cfg.gb)
+                                            } else {
+                                                format!("{used_gb:.1} / {} GB", s.cfg.gb)
+                                            }),
                                     ),
                             )
                             .child(
@@ -2068,7 +2074,7 @@ impl Studio {
                                     .child(
                                         div()
                                             .h_full()
-                                            .w(relative(fill_ratio.max(0.02)))
+                                            .w(relative(fill_ratio))
                                             .rounded_full()
                                             .bg(rgb(accent())),
                                     ),
@@ -3338,14 +3344,15 @@ impl Studio {
                 .child(
                     row()
                         .gap(px(6.))
-                        .child(label(format!(
-                            "{}  ·  {:.1} MB",
-                            Local
-                                .timestamp_millis_opt(p.start)
-                                .unwrap()
-                                .format("%d %b, %H:%M"),
-                            p.bytes as f64 / 1e6
-                        ))),
+                        .child(label(Local.timestamp_millis_opt(p.start).unwrap()
+                            .format("%d %b, %H:%M").to_string()))
+                        .child(fill())
+                        .child(label(format!("{:.1} MB", p.bytes as f64 / 1e6)))
+                        .when(!p.imported, |r| r.child(
+                            div().font_weight(FontWeight::MEDIUM).text_size(px(11.))
+                                .text_color(rgb(TEXT_2))
+                                .child(if p.path.extension().is_some_and(|e| e == "mp4") { "MP4" } else { "MKV" })
+                        )),
                 )
                 .when(menu_open, |c| {
                     let del_label = if confirming_del {
@@ -4534,8 +4541,8 @@ impl Studio {
                             .gap_0()
                             .child(heading("Feedback & quick clips").pb(px(4.)))
                             .child(setting_row(
-                                "Clip saved sound",
-                                "Click any tone to preview it",
+                                "Clip sound",
+                                "Plays on shortcut press. A falling tone means the save failed.",
                                 sounds,
                             ))
                             .child(setting_row(
@@ -5393,6 +5400,16 @@ impl Studio {
                                 "Silently checks GitHub Releases on launch and every 4 hours",
                                 cfg.auto_update,
                                 |u| u.change(|c| c.auto_update = !c.auto_update),
+                                cx,
+                            ))
+                            .child(setting_toggle(
+                                "Install updates at tray startup",
+                                "Check for updates and install before you open Lena",
+                                cfg.auto_update && cfg.auto_install,
+                                |u| u.change(|c| {
+                                    c.auto_install = !(c.auto_update && c.auto_install);
+                                    c.auto_update |= c.auto_install;
+                                }),
                                 cx,
                             ))
                             .child(setting_row(
@@ -6373,7 +6390,7 @@ impl Studio {
                             cx.listener(move |u, _, _, cx| {
                                 let mut s = u.data.lock().unwrap();
                                 if s.cfg.enabled {
-                                    s.quick.push((now(), sec));
+                                    s.queue_clip(sec);
                                 } else {
                                     s.notice = "Start recording to use quick clips".into();
                                 }
@@ -7381,8 +7398,12 @@ impl Render for Studio {
                     .border_1()
                     .border_color(hairline_strong())
                     .shadow_lg()
+                    .when(saved_file.is_some(), |r| r.child(glyph(0xe73e).text_color(rgb(0x5eead4))))
+                    .when(s.notice.starts_with("Saving"), |r| r.child(glyph(0xe823).text_color(rgb(accent()))))
                     .child(
                         div()
+                            .max_w(px(400.))
+                            .truncate()
                             .text_size(px(12.5))
                             .text_color(rgb(TEXT))
                             .child(s.notice.clone()),

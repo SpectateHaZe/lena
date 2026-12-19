@@ -127,6 +127,8 @@ pub fn start(shared: Shared) {
     thread::spawn(move || {
         // Delay first check so startup stays instant with zero network stall.
         thread::sleep(Duration::from_secs(4));
+        let mut startup = std::env::args().any(|a| a == "--background")
+            && !std::env::args().any(|a| a == "--updated");
         loop {
             let (closing, enabled) = {
                 let s = shared.lock().unwrap();
@@ -137,7 +139,14 @@ pub fn start(shared: Shared) {
             }
             if enabled {
                 check_inner(&shared, true);
+                if startup && tray::hidden() {
+                    let s = shared.lock().unwrap();
+                    if s.cfg.auto_install && let UpdateStatus::Available(info) = &s.update {
+                        install(shared.clone(), info.clone(), true);
+                    }
+                }
             }
+            startup = false;
             // Re-check every 4 hours, waking up quickly on shutdown.
             for _ in 0..(4 * 60 * 60 / 5) {
                 if shared.lock().unwrap().closing {
@@ -156,11 +165,15 @@ pub fn check_now(shared: Shared) {
 }
 
 pub fn download_and_install(shared: Shared, info: ReleaseInfo) {
+    install(shared, info, false);
+}
+
+fn install(shared: Shared, info: ReleaseInfo, automatic: bool) {
     if INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
     thread::spawn(move || {
-        let res = run_install(&shared, &info);
+        let res = run_install(&shared, &info, automatic);
         if let Err(err) = res {
             let mut s = shared.lock().unwrap();
             s.update = UpdateStatus::Error(err.clone());
@@ -305,7 +318,7 @@ fn select_exe_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
         })
 }
 
-fn run_install(shared: &Shared, info: &ReleaseInfo) -> Result<(), String> {
+fn run_install(shared: &Shared, info: &ReleaseInfo, automatic: bool) -> Result<(), String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
     let exe_dir = exe_path
@@ -355,52 +368,23 @@ fn run_install(shared: &Shared, info: &ReleaseInfo) -> Result<(), String> {
         }
     }
 
-    // Verify SHA-256 against SHA256SUMS.txt if published alongside the release.
-    if let Some(ref csum_url) = info.checksum_url {
-        let resp = http_get_bytes(csum_url, false)?;
-        if resp.status == 200 {
-            let text = String::from_utf8_lossy(&resp.body);
-            if let Some(expected) = parse_sha256_for(&text, &info.asset_name) {
-                let actual = sha256_file(&staging)?;
-                if !actual.eq_ignore_ascii_case(&expected) {
-                    let _ = fs::remove_file(&staging);
-                    return Err("SHA-256 verification failed — download rejected".into());
-                }
-            }
-        }
+    let url = info.checksum_url.as_ref().ok_or("Missing release checksums")?;
+    let resp = http_get_bytes(url, false)?;
+    let expected = parse_sha256_for(&String::from_utf8_lossy(&resp.body), &info.asset_name);
+    let actual = sha256_file(&staging)?;
+    if resp.status != 200 || !expected.is_some_and(|v| actual.eq_ignore_ascii_case(&v)) {
+        let _ = fs::remove_file(&staging);
+        return Err("Update checksum missing or invalid".into());
     }
 
-    {
-        let mut s = shared.lock().unwrap();
-        s.update = UpdateStatus::Installing {
-            version: info.version.clone(),
-        };
+    // Keep capture running if replacement or launch fails. The child waits for instance.lock.
+    let mut state = shared.lock().unwrap();
+    if state.closing || state.exporting > 0 || !state.quick.is_empty() || state.importing > 0
+        || (automatic && (!state.cfg.auto_update || !state.cfg.auto_install || !tray::hidden())) {
+        state.update = UpdateStatus::Available(info.clone());
         touch_state();
+        return Ok(());
     }
-
-    // Stop recording gracefully before swapping and relaunching so no MKV segment is corrupted.
-    let was_recording = {
-        let mut s = shared.lock().unwrap();
-        let rec = s.cfg.enabled;
-        s.closing = true;
-        s.cfg.enabled = false;
-        s.generation += 1;
-        rec
-    };
-    for _ in 0..100 {
-        if shared.lock().unwrap().stopped {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    // Restore saved enabled flag in settings.json if recording was active so Lena resumes on restart.
-    if was_recording {
-        let mut cfg = shared.lock().unwrap().cfg.clone();
-        cfg.enabled = true;
-        cfg.save();
-    }
-
     // Atomic binary replacement: Windows allows renaming a running .exe in place.
     let _ = fs::remove_file(&backup);
     if let Err(e) = fs::rename(&exe_path, &backup) {
@@ -415,11 +399,27 @@ fn run_install(shared: &Shared, info: &ReleaseInfo) -> Result<(), String> {
     }
 
     // Spawn the newly installed binary; `--updated` makes it wait briefly for our instance.lock.
-    if let Err(e) = Command::new(&exe_path).arg("--updated").spawn() {
+    let mut launch = Command::new(&exe_path);
+    launch.arg("--updated");
+    if automatic { launch.arg("--background"); }
+    if let Err(e) = launch.spawn() {
         // Roll back if launch fails.
         let _ = fs::remove_file(&exe_path);
         let _ = fs::rename(&backup, &exe_path);
         return Err(format!("Could not launch updated Lena: {e}"));
+    }
+
+    state.update = UpdateStatus::Installing { version: info.version.clone() };
+    state.closing = true;
+    state.cfg.enabled = false;
+    state.generation += 1;
+    drop(state);
+    touch_state();
+    for _ in 0..100 {
+        if shared.lock().unwrap().stopped {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 
     // Tell the GPUI event loop to quit cleanly so instance.lock is released immediately.
