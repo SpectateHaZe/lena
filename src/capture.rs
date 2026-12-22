@@ -285,6 +285,70 @@ fn pick_output(monitor: u32) -> Result<(IDXGIAdapter1, IDXGIOutput1, u32, u32), 
     }
 }
 
+/// Every duplication costs a full-screen surface that the driver frees late, so
+/// recreating a lost one each frame fills the graphics card and stalls the game.
+const RETRY: Duration = Duration::from_millis(250);
+const RETRY_UNSTABLE: Duration = Duration::from_secs(1);
+const LOSS_WINDOW: Duration = Duration::from_millis(3500);
+
+/// Counts recent losses; true once duplication clearly cannot hold on.
+#[derive(Default)]
+struct LossTracker(std::collections::VecDeque<Instant>);
+
+impl LossTracker {
+    fn lost(&mut self, now: Instant) -> bool {
+        self.0.push_back(now);
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > LOSS_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        self.0.len() >= 3
+    }
+}
+
+/// An OpenGL window that covers a monitor exactly is flipped straight to the display,
+/// which ends every duplication within milliseconds. One extra row past the bottom edge
+/// turns that off, and the game keeps looking and running the same.
+/// Only touches GLFW and LWJGL windows (Minecraft). True if a window was resized.
+fn unlock_fullscreen_game(output: &IDXGIOutput1) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let mut rect = RECT::default();
+        let Ok(desc) = output.GetDesc() else {
+            return false;
+        };
+        if !is_opengl_game(&String::from_utf16_lossy(&class[..len]))
+            || GetWindowRect(hwnd, &mut rect).is_err()
+            || rect != desc.DesktopCoordinates
+        {
+            return false;
+        }
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            rect.right - rect.left,
+            rect.bottom - rect.top + 1,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+        .is_ok()
+    }
+}
+
+fn is_opengl_game(class: &str) -> bool {
+    class.starts_with("GLFW") || class == "LWJGL"
+}
+
 fn create_d3d_device(
     adapter: &IDXGIAdapter1,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
@@ -1317,6 +1381,8 @@ pub fn start_hw(
         let mut last_new_frame = Instant::now();
         let mut last_recreate = Instant::now();
         let mut lost_since: Option<Instant> = None;
+        let mut losses = LossTracker::default();
+        let mut retry = RETRY;
 
         while !stop.load(Ordering::Relaxed) && !failed_flag.load(Ordering::Relaxed) {
             let mut dirty = false;
@@ -1354,7 +1420,18 @@ pub fn start_hw(
                     let lost = e.code() != DXGI_ERROR_WAIT_TIMEOUT;
                     let stale = last_new_frame.elapsed() > Duration::from_secs(5)
                         && last_recreate.elapsed() > Duration::from_secs(5);
-                    if lost || stale {
+                    // Count each lost duplication once, not every tick spent without one.
+                    if lost && dupl.take().is_some() {
+                        retry = RETRY;
+                        if losses.lost(Instant::now()) {
+                            if unlock_fullscreen_game(&out1) {
+                                losses = LossTracker::default();
+                            } else {
+                                retry = RETRY_UNSTABLE;
+                            }
+                        }
+                    }
+                    if stale || (lost && last_recreate.elapsed() >= retry) {
                         last_recreate = Instant::now();
                         dupl = None; // release before re-duplicating
                         match unsafe { out1.DuplicateOutput(&dev) } {
@@ -1522,6 +1599,30 @@ pub fn start_hw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repeated_losses_count_as_unstable() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut game = LossTracker::default();
+        assert!(!game.lost(at(0)));
+        assert!(!game.lost(at(250)));
+        assert!(game.lost(at(500)));
+        // Stays unstable at the slower retry pace.
+        assert!((1..20).all(|i| game.lost(at(500 + i * 1033))));
+        // An alt-tab or UAC prompt now and then does not count.
+        let mut rare = LossTracker::default();
+        assert!((0..20).all(|i| !rare.lost(at(i * 2000))));
+    }
+
+    #[test]
+    fn only_opengl_game_windows_are_resized() {
+        assert!(is_opengl_game("GLFW30"));
+        assert!(is_opengl_game("LWJGL"));
+        for other in ["SDL_app", "Chrome_WidgetWin_1", "UnrealWindow", "Progman", ""] {
+            assert!(!is_opengl_game(other));
+        }
+    }
 
     #[test]
     fn target_dimensions_preserve_aspect_and_even() {
