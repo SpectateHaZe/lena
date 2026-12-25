@@ -310,28 +310,125 @@ impl LossTracker {
 }
 
 /// An OpenGL window that covers a monitor exactly is flipped straight to the display,
-/// which ends every duplication within milliseconds. One extra row past the bottom edge
-/// turns that off, and the game keeps looking and running the same.
+/// which ends every duplication within milliseconds (or stalls it on the last frame)
+/// and also freezes Discord screen share. One extra row past the bottom edge turns
+/// direct-flip off while the game keeps looking and running the same.
 /// Only touches GLFW and LWJGL windows (Minecraft). True if a window was resized.
-fn unlock_fullscreen_game(output: &IDXGIOutput1) -> bool {
+const UNLOCK_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct UnlockState {
+    last: Option<(isize, Instant)>,
+}
+
+impl UnlockState {
+    fn can_try(&self, hwnd: isize, now: Instant) -> bool {
+        match self.last {
+            Some((prev, at)) if prev == hwnd && now.duration_since(at) < UNLOCK_COOLDOWN => false,
+            _ => true,
+        }
+    }
+
+    fn mark(&mut self, hwnd: isize, now: Instant) {
+        self.last = Some((hwnd, now));
+    }
+}
+
+struct DpiV2Guard(isize);
+impl DpiV2Guard {
+    fn enter() -> Self {
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
+        }
+        Self(unsafe { SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2) })
+    }
+}
+impl Drop for DpiV2Guard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
+            }
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
+fn opengl_fullscreen_hwnd_on_monitor(mon: RECT) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
     };
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
-        let mut rect = RECT::default();
-        let Ok(desc) = output.GetDesc() else {
-            return false;
-        };
-        if !is_opengl_game(&String::from_utf16_lossy(&class[..len]))
-            || GetWindowRect(hwnd, &mut rect).is_err()
-            || rect != desc.DesktopCoordinates
-        {
+    use windows::core::BOOL;
+
+    unsafe fn matches(hwnd: HWND, mon: RECT) -> bool {
+        if hwnd.0.is_null() {
             return false;
         }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let mut class = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            if !is_opengl_game(&String::from_utf16_lossy(&class[..len])) {
+                return false;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).is_ok() && rect == mon
+        }
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    if unsafe { matches(fg, mon) } {
+        return Some(fg);
+    }
+
+    struct Search {
+        mon: RECT,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let search = &mut *(lparam.0 as *mut Search);
+            if matches(hwnd, search.mon) {
+                search.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut search = Search { mon, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.found
+}
+
+fn unlock_fullscreen_game(output: &IDXGIOutput1, unlocks: &mut UnlockState, now: Instant) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+    let _dpi = DpiV2Guard::enter();
+    let Ok(desc) = (unsafe { output.GetDesc() }) else {
+        return false;
+    };
+    let Some(hwnd) = opengl_fullscreen_hwnd_on_monitor(desc.DesktopCoordinates) else {
+        return false;
+    };
+    if !unlocks.can_try(hwnd.0 as isize, now) {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() || rect != desc.DesktopCoordinates {
+        return false;
+    }
+    let ok = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -342,7 +439,11 @@ fn unlock_fullscreen_game(output: &IDXGIOutput1) -> bool {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
         .is_ok()
+    };
+    if ok {
+        unlocks.mark(hwnd.0 as isize, now);
     }
+    ok
 }
 
 fn is_opengl_game(class: &str) -> bool {
@@ -1382,6 +1483,7 @@ pub fn start_hw(
         let mut last_recreate = Instant::now();
         let mut lost_since: Option<Instant> = None;
         let mut losses = LossTracker::default();
+        let mut unlocks = UnlockState::default();
         let mut retry = RETRY;
 
         while !stop.load(Ordering::Relaxed) && !failed_flag.load(Ordering::Relaxed) {
@@ -1420,16 +1522,20 @@ pub fn start_hw(
                     let lost = e.code() != DXGI_ERROR_WAIT_TIMEOUT;
                     let stale = last_new_frame.elapsed() > Duration::from_secs(5)
                         && last_recreate.elapsed() > Duration::from_secs(5);
+                    let now = Instant::now();
                     // Count each lost duplication once, not every tick spent without one.
                     if lost && dupl.take().is_some() {
                         retry = RETRY;
-                        if losses.lost(Instant::now()) {
-                            if unlock_fullscreen_game(&out1) {
+                        if losses.lost(now) {
+                            if unlock_fullscreen_game(&out1, &mut unlocks, now) {
                                 losses = LossTracker::default();
                             } else {
                                 retry = RETRY_UNSTABLE;
                             }
                         }
+                    }
+                    if stale {
+                        let _ = unlock_fullscreen_game(&out1, &mut unlocks, now);
                     }
                     if stale || (lost && last_recreate.elapsed() >= retry) {
                         last_recreate = Instant::now();
@@ -1613,6 +1719,19 @@ mod tests {
         // An alt-tab or UAC prompt now and then does not count.
         let mut rare = LossTracker::default();
         assert!((0..20).all(|i| !rare.lost(at(i * 2000))));
+    }
+
+    #[test]
+    fn unlock_cooldown_prevents_spamming_same_window() {
+        let t = Instant::now();
+        let mut unlocks = UnlockState::default();
+        assert!(unlocks.can_try(100, t));
+        unlocks.mark(100, t);
+        assert!(!unlocks.can_try(100, t + Duration::from_secs(1)));
+        assert!(!unlocks.can_try(100, t + Duration::from_secs(4)));
+        assert!(unlocks.can_try(100, t + Duration::from_secs(5)));
+        // A different window handle can be unlocked immediately.
+        assert!(unlocks.can_try(200, t + Duration::from_secs(1)));
     }
 
     #[test]
